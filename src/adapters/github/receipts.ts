@@ -124,42 +124,78 @@ export interface CommentLike {
 }
 
 /**
- * Only receipts written by the automation or by someone who can already spend
- * the project's money are believed.
+ * Only receipts written by GitPay's allowlisted automation bot or by someone
+ * who can already spend the project's money are believed.
  *
  * A forged receipt withholds a payment rather than causing one, so this is
- * griefing protection rather than theft protection — but a contributor should
- * not be able to block someone else's payout with a comment.
+ * griefing protection rather than theft protection — but a contributor or an
+ * unrelated installed bot should not be able to block someone else's payout
+ * with a comment.
  *
  * This is the offline half. `MEMBER` and `COLLABORATOR` do not imply write
  * access, so the ledger also confirms it with GitHub before believing one.
  */
 const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
-export function isTrustedReceiptAuthor(comment: CommentLike): boolean {
-  if ((comment.user?.type ?? "") === "Bot") return true;
-  return TRUSTED_ASSOCIATIONS.has((comment.author_association ?? "").toUpperCase());
+/** Default GitHub Actions bot login used when GitPay runs with `${{ github.token }}`. */
+export const DEFAULT_TRUSTED_BOT_LOGINS = ["github-actions[bot]"] as const;
+
+const DEFAULT_TRUSTED_BOT_SET: ReadonlySet<string> = new Set(DEFAULT_TRUSTED_BOT_LOGINS);
+
+function normalizeBotLogin(login: string | null | undefined): string {
+  return (login ?? "").trim().toLowerCase();
+}
+
+function resolveTrustedBots(trustedBotLogins?: readonly string[]): ReadonlySet<string> {
+  if (trustedBotLogins === undefined) return DEFAULT_TRUSTED_BOT_SET;
+  const normalized = new Set<string>();
+  for (const login of trustedBotLogins) {
+    const clean = normalizeBotLogin(login);
+    if (clean) normalized.add(clean);
+  }
+  return normalized;
+}
+
+function isBotAuthor(comment: CommentLike): boolean {
+  return (comment.user?.type ?? "").trim().toLowerCase() === "bot";
+}
+
+function isTrustedBot(comment: CommentLike, trustedBots: ReadonlySet<string>): boolean {
+  if (!isBotAuthor(comment)) return false;
+  const login = normalizeBotLogin(comment.user?.login);
+  return login.length > 0 && trustedBots.has(login);
+}
+
+function isTrustedAuthor(comment: CommentLike, trustedBots: ReadonlySet<string>): boolean {
+  // Bots are judged solely against the allowlist so an untrusted installed app
+  // cannot slip through via author_association.
+  if (isBotAuthor(comment)) return isTrustedBot(comment, trustedBots);
+  return TRUSTED_ASSOCIATIONS.has((comment.author_association ?? "").trim().toUpperCase());
+}
+
+export function isTrustedReceiptAuthor(
+  comment: CommentLike,
+  trustedBotLogins?: readonly string[],
+): boolean {
+  return isTrustedAuthor(comment, resolveTrustedBots(trustedBotLogins));
 }
 
 /** Finds a trusted receipt for `key` among comments. Pure, so it is testable. */
 /** Fallback for receipts written before the marker carried the transaction. */
 const LEGACY_TRANSACTION = /^- Transaction: `([^`]+)`/m;
 
-/**
- * A settled payout leaves two comments — the pre-broadcast record and the
- * confirmation. Both carry the same key, so the whole thread is scanned and the
- * strongest status wins. Returning the first match would report a completed
- * payout as still broadcasting, which is safe but wrong, and would send someone
- * to a block explorer for no reason.
- */
-export function findReceipt(comments: readonly CommentLike[], key: string): Receipt | undefined {
+function findReceiptWithTrustedBots(
+  comments: readonly CommentLike[],
+  key: string,
+  trustedBots: ReadonlySet<string>,
+): Receipt | undefined {
   let found: Receipt | undefined;
 
   for (const comment of comments) {
     const body = comment.body ?? "";
     const marker = parseMarker(body);
     if (marker["key"] === undefined || !sameKey(marker["key"], key)) continue;
-    if (!isTrustedReceiptAuthor(comment)) continue;
+    if (!isTrustedAuthor(comment, trustedBots)) continue;
 
     const transaction = marker["tx"] ?? LEGACY_TRANSACTION.exec(body)?.[1];
     // The prose is read only for legacy receipts whose marker carries no
@@ -181,6 +217,21 @@ export function findReceipt(comments: readonly CommentLike[], key: string): Rece
   return found;
 }
 
+/**
+ * A settled payout leaves two comments — the pre-broadcast record and the
+ * confirmation. Both carry the same key, so the whole thread is scanned and the
+ * strongest status wins. Returning the first match would report a completed
+ * payout as still broadcasting, which is safe but wrong, and would send someone
+ * to a block explorer for no reason.
+ */
+export function findReceipt(
+  comments: readonly CommentLike[],
+  key: string,
+  trustedBotLogins?: readonly string[],
+): Receipt | undefined {
+  return findReceiptWithTrustedBots(comments, key, resolveTrustedBots(trustedBotLogins));
+}
+
 export interface PullRequestRef {
   /** `owner/repo`. */
   repo: string;
@@ -188,6 +239,8 @@ export interface PullRequestRef {
   number: number;
   token: string;
   apiBase?: string;
+  /** Allowlisted bot logins (defaults to `github-actions[bot]`). Pass `[]` to trust no bots. */
+  trustedBotLogins?: readonly string[];
   /** Presentation only — never consulted when deciding if a payout happened. */
   context?: PayoutContext;
 }
@@ -216,9 +269,11 @@ async function githubJson(url: string, token: string): Promise<CommentLike[]> {
 export class PullRequestReceiptLedger implements SettlementLedger {
   readonly id = "github-pr-receipt";
   private readonly ref: PullRequestRef;
+  private readonly trustedBots: ReadonlySet<string>;
 
   constructor(ref: PullRequestRef) {
     this.ref = ref;
+    this.trustedBots = resolveTrustedBots(ref.trustedBotLogins);
   }
 
   private base(): string {
@@ -231,7 +286,11 @@ export class PullRequestReceiptLedger implements SettlementLedger {
     const unvouched: string[] = [];
     for (let page = 1; page <= 20; page += 1) {
       const batch = await githubJson(`${this.base()}?per_page=100&page=${page}`, this.ref.token);
-      const found = findReceipt(await this.vouched(batch, key, writers, unvouched), key);
+      const found = findReceiptWithTrustedBots(
+        await this.vouched(batch, key, writers, unvouched),
+        key,
+        this.trustedBots,
+      );
       if (found) return found;
       if (batch.length < 100) return this.refuseUnvouched(key, unvouched);
     }
@@ -245,8 +304,8 @@ export class PullRequestReceiptLedger implements SettlementLedger {
    * Keeps the receipts for `key` that can be believed, and names in
    * `unvouched` the human authors of ones that cannot: a MEMBER or
    * COLLABORATOR who cannot push here now. Only matching receipts are
-   * looked up, and GitPay's own come from a bot, so a normal run makes no
-   * extra call. A failed lookup throws, refusing the payout.
+   * looked up, and GitPay's own come from an allowlisted bot, so a normal run
+   * makes no extra call. A failed lookup throws, refusing the payout.
    */
   private async vouched(
     batch: readonly CommentLike[],
@@ -257,10 +316,10 @@ export class PullRequestReceiptLedger implements SettlementLedger {
     const kept: CommentLike[] = [];
     for (const comment of batch) {
       const recorded = parseReceiptKey(comment.body ?? "");
-      if (recorded === undefined || !sameKey(recorded, key) || !isTrustedReceiptAuthor(comment)) {
+      if (recorded === undefined || !sameKey(recorded, key) || !isTrustedAuthor(comment, this.trustedBots)) {
         continue;
       }
-      if (comment.user?.type === "Bot" || associationImpliesWrite(comment.author_association)) {
+      if (isTrustedBot(comment, this.trustedBots) || associationImpliesWrite(comment.author_association)) {
         kept.push(comment);
         continue;
       }

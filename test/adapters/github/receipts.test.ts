@@ -216,3 +216,87 @@ test("GitPay's own bot receipts and unrelated comments cost no permission lookup
   assert.equal((await ledger().lookup(KEY))?.status, "settled");
   assert.deepEqual(looked, []);
 });
+
+test("untrusted bots cannot pass receipt author checks even with elevated associations or missing logins", () => {
+  assert.equal(isTrustedReceiptAuthor({ user: { type: "Bot", login: "other-app[bot]" } }), false);
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "Bot", login: "other-app[bot]" }, author_association: "NONE" }),
+    false,
+  );
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "Bot", login: "other-app[bot]" }, author_association: "MEMBER" }),
+    false,
+  );
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "Bot", login: "other-app[bot]" }, author_association: "COLLABORATOR" }),
+    false,
+  );
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "Bot", login: "other-app[bot]" }, author_association: "OWNER" }),
+    false,
+  );
+  assert.equal(isTrustedReceiptAuthor({ user: { type: "Bot" } }), false);
+  assert.equal(isTrustedReceiptAuthor({ user: { type: "Bot", login: "   " } }), false);
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "User", login: "github-actions[bot]" }, author_association: "NONE" }),
+    false,
+  );
+  assert.equal(isTrustedReceiptAuthor({ user: { type: "bot", login: "GitHub-Actions[bot]" } }), true);
+  assert.equal(
+    isTrustedReceiptAuthor({ user: { type: "Bot", login: "custom-gitpay[bot]" } }, ["custom-gitpay[bot]"]),
+    true,
+  );
+  assert.equal(isTrustedReceiptAuthor(BOT, ["custom-gitpay[bot]"]), false);
+  assert.equal(isTrustedReceiptAuthor(BOT, []), false);
+  assert.equal(isTrustedReceiptAuthor(BOT, ["   "]), false);
+});
+
+test("an untrusted bot cannot forge a receipt to block a payout", async () => {
+  const forged = [
+    { body: receipt, user: { type: "Bot", login: "evil-app[bot]" }, author_association: "NONE" },
+    { body: receipt, user: { type: "Bot", login: "evil-app[bot]" }, author_association: "MEMBER" },
+    { body: receipt, user: { type: "Bot", login: "evil-app[bot]" }, author_association: "OWNER" },
+    { body: receipt, user: { type: "Bot" } },
+  ];
+  assert.equal(findReceipt(forged, KEY), undefined);
+  const looked = fakeGitHub(forged, { "evil-app[bot]": "admin" });
+  assert.equal(await ledger().lookup(KEY), undefined);
+  assert.deepEqual(looked, []);
+
+  // A forged settled receipt from an untrusted bot must not shadow a real broadcasting record.
+  const broadcasting = formatReceipt({ key: KEY, status: "broadcasting", transaction: "0xreal" });
+  const mixed = [
+    { body: receipt, user: { type: "Bot", login: "evil-app[bot]" }, author_association: "NONE" },
+    { body: broadcasting, ...BOT },
+  ];
+  fakeGitHub(mixed, {});
+  assert.deepEqual(await ledger().lookup(KEY), { key: KEY, status: "broadcasting", transaction: "0xreal" });
+});
+
+test("a ledger configured with custom trustedBotLogins trusts only those bots and snapshots the list", async () => {
+  const allowed = ["custom-gitpay[bot]"];
+  const custom = { user: { type: "Bot", login: "Custom-GitPay[bot]" } };
+  const customLedger = new PullRequestReceiptLedger({
+    repo: "kpj2006/demo-XOps",
+    number: 1,
+    token: "t",
+    trustedBotLogins: allowed,
+  });
+  // Mutating the caller's array after construction must not widen trust.
+  allowed.push("evil-app[bot]");
+
+  const looked = fakeGitHub(
+    [
+      { body: receipt, ...BOT },
+      { body: receipt, user: { type: "Bot", login: "evil-app[bot]" } },
+    ],
+    {},
+  );
+  assert.equal(await customLedger.lookup(KEY), undefined);
+  assert.deepEqual(looked, []);
+
+  const looked2 = fakeGitHub([{ body: receipt, ...custom }], {});
+  assert.equal((await customLedger.lookup(KEY))?.transaction, "0xabc");
+  assert.deepEqual(looked2, []);
+  assert.equal(findReceipt([{ body: receipt, ...custom }], KEY, ["custom-gitpay[bot]"])?.transaction, "0xabc");
+});
