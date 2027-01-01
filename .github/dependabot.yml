@@ -1,58 +1,27 @@
-# Dependabot Configuration
-# Documentation: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+# Dependabot configuration
+# Docs: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
-# GitPay is a single Node.js/TypeScript project (npm) that ships as a GitHub Action.
-# Only the ecosystems actually in use are configured below.
+# Only GitHub Actions is enabled by default, because an ecosystem without manifests makes every
+# Dependabot run fail. Add a block for each package manager your project actually uses, e.g.:
+#
+#   - package-ecosystem: "npm"        # also: pip, pub, cargo, gomod, gradle, maven, docker, ...
+#     directory: "/"                  # folder containing package.json / requirements.txt / pubspec.yaml
+#     schedule: { interval: "weekly" }
+#     open-pull-requests-limit: 5
+#     labels: ["dependencies"]
+#     commit-message: { prefix: "chore(deps)" }
 
 version: 2
 updates:
-  # NPM - JavaScript/Node.js
-  - package-ecosystem: "npm"
+  - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]
     labels:
       - "dependencies"
-      - "npm"
     commit-message:
       prefix: "chore(deps)"
-      include: "scope"
-    pull-request-branch-name:
-      separator: "-"
-
-  # NPM - the marketing site in frontend/ (never shipped with the Action)
-  - package-ecosystem: "npm"
-    directory: "/frontend"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-      - "npm"
-    commit-message:
-      prefix: "chore(deps)"
-      include: "scope"
-    pull-request-branch-name:
-      separator: "-"
-
-  # GitHub Actions - keep workflow actions up to date
-  - package-ecosystem: "github-actions"
-    directory: "/"  # Scans .github/workflows/
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-      - "github-actions"
-    commit-message:
-      prefix: "chore(deps)"
-      include: "scope"
-    pull-request-branch-name:
-      separator: "-"
